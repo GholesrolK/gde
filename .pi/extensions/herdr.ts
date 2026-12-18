@@ -25,6 +25,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { readFileSync } from "node:fs";
 
 const execFileAsync = promisify(execFile);
 
@@ -75,6 +76,25 @@ async function herdrApp(args: string[], timeoutMs = 30_000): Promise<HcResult> {
 	const bin = await resolveBin("herdr-app");
 	if (!bin) return { code: 127, stdout: "", stderr: "herdr-app not found on PATH or ~/.local/bin" };
 	return tryExec(bin, args, timeoutMs);
+}
+
+// Best-effort: is the side panel currently showing this child? Reads the
+// active layout's saved click state; defaults to "show" when unreadable.
+async function panelToggleState(panel: string): Promise<boolean> {
+	try {
+		const status = await herdrApp(["status"], 10_000);
+		const layoutName = parseJson(status.stdout)?.layout;
+		if (typeof layoutName !== "string") return true;
+		const statePath = `${process.env.HOME}/.config/herdr-app/layouts/.state/${layoutName}.json`;
+		const nodes = parseJson(readFileSync(statePath, "utf8"))?.nodes as
+			| Record<string, { hidden?: boolean; active?: string }>
+			| undefined;
+		if (!nodes) return true;
+		const showing = nodes.panel?.hidden === false && nodes["panel-body"]?.active === panel;
+		return !showing;
+	} catch {
+		return true;
+	}
 }
 
 function result(text: string) {
@@ -180,8 +200,8 @@ export default function herdrExtension(pi: ExtensionAPI) {
 		description:
 			"Show, hide, or toggle a Herdr window panel beside the terminals: " +
 			"changes (live git diff of the focused repo — re-renders as files change), " +
-			"files (file browser), sidebar. Show the changes panel when the person " +
-			"wants to review edits; it updates live while you edit.",
+			"files (file browser), sidebar. changes/files open the side panel with that " +
+			"view; show it when the person wants to review edits.",
 		parameters: Type.Object({
 			action: Type.String({ description: "show | hide | toggle" }),
 			panel: Type.Optional(Type.String({ description: "changes (default) | files | sidebar" })),
@@ -195,9 +215,26 @@ export default function herdrExtension(pi: ExtensionAPI) {
 			if (!["changes", "files", "sidebar"].includes(panel)) {
 				return result(`herdr_panel: unknown panel "${panel}". Use: changes, files, sidebar.`);
 			}
-			const r = await herdrApp(["do", `layout.${action}`, JSON.stringify({ id: panel })]);
-			if (r.code !== 0) return result(`herdr_panel failed: ${(r.stderr || r.stdout).trim()}`);
-			return result(`layout.${action} {id:"${panel}"} ok`);
+
+			// The sidebar is a top-level node; changes/files live inside the "panel"
+			// column's "panel-body" stack — select the child, then show the column.
+			if (panel === "sidebar") {
+				const r = await herdrApp(["do", `layout.${action}`, JSON.stringify({ id: "sidebar" })]);
+				if (r.code !== 0) return result(`herdr_panel failed: ${(r.stderr || r.stdout).trim()}`);
+				return result(`layout.${action} {id:"sidebar"} ok`);
+			}
+
+			const show = action === "show" || (action === "toggle" && (await panelToggleState(panel)));
+			const calls = show
+				? [
+						herdrApp(["do", "layout.select", JSON.stringify({ stack: "panel-body", child: panel })]),
+						herdrApp(["do", "layout.show", JSON.stringify({ id: "panel" })]),
+				]
+				: [herdrApp(["do", "layout.hide", JSON.stringify({ id: "panel" })])];
+			const outs = await Promise.all(calls);
+			const bad = outs.find((o) => o.code !== 0);
+			if (bad) return result(`herdr_panel failed: ${(bad.stderr || bad.stdout).trim()}`);
+			return result(`panel "${panel}" ${show ? "shown" : "hidden"}`);
 		},
 	});
 
