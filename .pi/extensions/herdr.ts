@@ -26,10 +26,22 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-// herdr-core is on PATH (~/.local/bin); fall back to the absolute path in case
-// the extension host's PATH is stripped.
-const HC_CANDIDATES = ["herdr-core", `${process.env.HOME}/.local/bin/herdr-core`];
-let HC_BIN: string | null = null;
+// herdr-core and herdr-app are on PATH (~/.local/bin); fall back to absolute
+// paths in case the extension host's PATH is stripped.
+const BIN_CACHE = new Map<string, string>();
+
+async function resolveBin(name: string): Promise<string | null> {
+	const cached = BIN_CACHE.get(name);
+	if (cached) return cached;
+	for (const candidate of [name, `${process.env.HOME}/.local/bin/${name}`]) {
+		const r = await tryExec(candidate, ["--version"], 10_000);
+		if (r.code === 0) {
+			BIN_CACHE.set(name, candidate);
+			return candidate;
+		}
+	}
+	return null;
+}
 
 interface HcResult {
 	code: number;
@@ -51,21 +63,15 @@ async function tryExec(bin: string, args: string[], timeoutMs: number): Promise<
 	}
 }
 
-async function resolveHc(): Promise<string | null> {
-	if (HC_BIN) return HC_BIN;
-	for (const candidate of HC_CANDIDATES) {
-		const r = await tryExec(candidate, ["--version"], 10_000);
-		if (r.code === 0) {
-			HC_BIN = candidate;
-			return HC_BIN;
-		}
-	}
-	return null;
+async function hc(args: string[], timeoutMs = 60_000): Promise<HcResult> {
+	const bin = await resolveBin("herdr-core");
+	if (!bin) return { code: 127, stdout: "", stderr: "herdr-core (hc) not found on PATH or ~/.local/bin" };
+	return tryExec(bin, args, timeoutMs);
 }
 
-async function hc(args: string[], timeoutMs = 60_000): Promise<HcResult> {
-	const bin = await resolveHc();
-	if (!bin) return { code: 127, stdout: "", stderr: "herdr-core (hc) not found on PATH or ~/.local/bin" };
+async function herdrApp(args: string[], timeoutMs = 30_000): Promise<HcResult> {
+	const bin = await resolveBin("herdr-app");
+	if (!bin) return { code: 127, stdout: "", stderr: "herdr-app not found on PATH or ~/.local/bin" };
 	return tryExec(bin, args, timeoutMs);
 }
 
@@ -257,6 +263,34 @@ export default function herdrExtension(pi: ExtensionAPI) {
 		},
 	});
 
+	// -------------------------------------------------------- window panels
+	pi.registerTool({
+		name: "herdr_panel",
+		label: "Herdr Panel",
+		description:
+			"Show, hide, or toggle a Herdr window panel beside the terminals: " +
+			"changes (live git diff of the focused repo — re-renders as files change), " +
+			"files (file browser), sidebar. Show the changes panel when the person " +
+			"wants to review edits; it updates live while you edit.",
+		parameters: Type.Object({
+			action: Type.String({ description: "show | hide | toggle" }),
+			panel: Type.Optional(Type.String({ description: "changes (default) | files | sidebar" })),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+			const action = params.action;
+			if (action !== "show" && action !== "hide" && action !== "toggle") {
+				return result("herdr_panel: action must be show, hide, or toggle.");
+			}
+			const panel = params.panel ?? "changes";
+			if (!["changes", "files", "sidebar"].includes(panel)) {
+				return result(`herdr_panel: unknown panel "${panel}". Use: changes, files, sidebar.`);
+			}
+			const r = await herdrApp(["do", `layout.${action}`, JSON.stringify({ id: panel })]);
+			if (r.code !== 0) return result(`herdr_panel failed: ${(r.stderr || r.stdout).trim()}`);
+			return result(`layout.${action} {id:"${panel}"} ok`);
+		},
+	});
+
 	// ------------------------------------------------------------- misc bits
 	pi.on("agent_settled", async () => {
 		// Desktop notification via OSC 777 (herdr's terminals are Ghostty-based).
@@ -266,7 +300,7 @@ export default function herdrExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		const bin = await resolveHc();
+		const bin = await resolveBin("herdr-core");
 		if (!bin) {
 			ctx.ui.notify("herdr-core (hc) not found — herdr tools will fail", "warning");
 		}
