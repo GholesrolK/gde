@@ -1,0 +1,4 @@
+node_modules/
+.archify/
+*.log
+.DS_Store
